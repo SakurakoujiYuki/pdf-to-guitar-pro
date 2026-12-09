@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.gp
+*.wav
+*.pdf
+dist/
+build/
+*.egg-info/
+.obsidian/
+examples/

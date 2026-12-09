@@ -1,0 +1,75 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 586 >>
+stream
+0.4 w
+40 600 m 540 600 l S
+40 606 m 540 606 l S
+40 612 m 540 612 l S
+40 618 m 540 618 l S
+40 624 m 540 624 l S
+40 630 m 540 630 l S
+40 660 m 540 660 l S
+40 666 m 540 666 l S
+40 672 m 540 672 l S
+40 678 m 540 678 l S
+40 684 m 540 684 l S
+40 690 m 540 690 l S
+40 600 1 90 re f
+290 600 1 90 re f
+540 600 1 90 re f
+1 g 119 686 9 9 re f 0 g
+BT /F1 8 Tf 1 0 0 1 120 688 Tm <0014> Tj ET
+1 g 119 596 9 9 re f 0 g
+BT /F1 8 Tf 1 0 0 1 120 598 Tm <0011> Tj ET
+1 g 374 680 9 9 re f 0 g
+BT /F1 8 Tf 1 0 0 1 375 682 Tm <0016> Tj ET
+1 g 374 602 9 9 re f 0 g
+BT /F1 8 Tf 1 0 0 1 375 604 Tm <0013> Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5 /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> /DW 500 /FontDescriptor 8 0 R >>
+endobj
+7 0 obj
+<< /Length 334 >>
+stream
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Digits def /CMapType 2 def
+1 begincodespacerange <0000> <ffff> endcodespacerange
+1 beginbfrange <0011> <001a> <0030> endbfrange
+endcmap CMapName currentdict /CMap defineresource pop end end
+endstream
+endobj
+8 0 obj
+<< /Type /FontDescriptor /FontName /HeiseiKakuGo-W5 /Flags 4 /FontBBox [-92 -250 1100 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000878 00000 n 
+0000001018 00000 n 
+0000001203 00000 n 
+0000001588 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+1764
+%%EOF
