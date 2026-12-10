@@ -1,10 +1,11 @@
 """Standard PDF content-stream parser for vector guitar TAB sheets.
 
 Supports FlateDecode streams, compressed object streams (/ObjStm), single or
-array /Contents, page-level /Resources inheritance, Type0 (Identity-H +
-ToUnicode) and Simple Fonts (TrueType/Type1 with MacRoman/WinAnsi/Differences
-and ToUnicode), Tj/TJ text operators with CTM-aware font sizing, and standard
-PDF path state machine (m/l/c/v/y/re/h/S/s/f/F/f*/B/B*/b/b*/W/n).
+array /Contents, page-level /Resources inheritance, Form XObject (Do) recursion,
+Type0 (Identity-H + ToUnicode with variable code_bytes) and Simple Fonts
+(TrueType/Type1 with MacRoman/WinAnsi/Differences and ToUnicode), Tj/TJ text
+operators with CTM-aware font sizing, and standard PDF path state machine
+(m/l/c/v/y/re/h/S/s/f/F/f*/B/B*/b/b*/W/n).
 
 Coordinates are PDF user space after applying the content transform (y points up).
 """
@@ -170,11 +171,10 @@ def _encoding_table(name):
 # --------------------------------------------------------------------------
 class Pdf:
     def __init__(self, path):
-        self.path = path
         with open(path, "rb") as f:
             self.raw = f.read()
         self.objs = {}
-        for m in re.finditer(rb"(\d+)\s+0\s+obj\b", self.raw):
+        for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b", self.raw):
             num = int(m.group(1))
             end = self.raw.find(b"endobj", m.end())
             if end >= 0:
@@ -214,7 +214,7 @@ class Pdf:
     def _collect_pages(self):
         """优先沿 Catalog -> Pages -> Kids 树按页面顺序展开，失败时回退排序扫描。"""
         root_id = None
-        m_root = re.search(rb"/Root\s+(\d+)\s+0\s+R", self.raw)
+        m_root = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", self.raw)
         if m_root:
             root_id = int(m_root.group(1))
         else:
@@ -224,7 +224,7 @@ class Pdf:
                     break
 
         if root_id is not None and root_id in self.objs:
-            m_pages = re.search(rb"/Pages\s+(\d+)\s+0\s+R", self.objs[root_id])
+            m_pages = re.search(rb"/Pages\s+(\d+)\s+\d+\s+R", self.objs[root_id])
             if m_pages:
                 ordered = []
                 visited = set()
@@ -239,7 +239,7 @@ class Pdf:
                         if km:
                             arr = _extract_array_body(body, km.end() - 1)
                             if arr is not None:
-                                for ref in re.findall(rb"(\d+)\s+0\s+R", arr):
+                                for ref in re.findall(rb"(\d+)\s+\d+\s+R", arr):
                                     walk(int(ref))
                     elif re.search(rb"/Type\s*/Page(?![a-zA-Z])", body):
                         ordered.append(node_id)
@@ -286,7 +286,7 @@ class Pdf:
 
     def _resolve_dict_or_ref(self, parent_body, key_pattern):
         """解析键对应的内联字典或间接引用对象体。"""
-        m_ref = re.search(key_pattern + rb"\s+(\d+)\s+0\s+R", parent_body)
+        m_ref = re.search(key_pattern + rb"\s+(\d+)\s+\d+\s+R", parent_body)
         if m_ref:
             ref_id = int(m_ref.group(1))
             ref_body = self.objs.get(ref_id, b"")
@@ -300,7 +300,7 @@ class Pdf:
 
     def _resolve_array_or_ref(self, parent_body, key_pattern):
         """解析键对应的内联数组或间接引用数组字节切片。"""
-        m_ref = re.search(key_pattern + rb"\s+(\d+)\s+0\s+R", parent_body)
+        m_ref = re.search(key_pattern + rb"\s+(\d+)\s+\d+\s+R", parent_body)
         if m_ref:
             ref_body = self.objs.get(int(m_ref.group(1)), b"")
             pos = ref_body.find(b"[")
@@ -416,7 +416,7 @@ class Pdf:
             return self._font_cache[num]
         body = self.objs.get(num, b"")
         is_type0 = bool(re.search(rb"/Subtype\s*/Type0\b", body))
-        tu = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
+        tu = re.search(rb"/ToUnicode\s+(\d+)\s+\d+\s+R", body)
         uni, code_bytes = self._to_unicode(int(tu.group(1))) if tu else ({}, 2 if is_type0 else 1)
 
         widths = {}
@@ -426,14 +426,15 @@ class Pdf:
         if is_type0:
             desc_arr = self._resolve_array_or_ref(body, rb"/DescendantFonts")
             if desc_arr is not None:
-                m_cf = re.search(rb"(\d+)\s+0\s+R", desc_arr)
+                m_cf = re.search(rb"(\d+)\s+\d+\s+R", desc_arr)
                 if m_cf:
                     cf = self.objs.get(int(m_cf.group(1)), b"")
                     m_dw = re.search(rb"/DW\s+(\d+(?:\.\d+)?)", cf)
                     if m_dw:
                         default_width = float(m_dw.group(1))
                     widths = self._parse_cid_widths(cf)
-            code_bytes = 2
+            if not tu or code_bytes <= 0:
+                code_bytes = 2
         else:
             code_bytes = 1
             enc_map = self._parse_simple_encoding(body)
@@ -455,35 +456,50 @@ class Pdf:
         self._font_cache[num] = fd
         return fd
 
+    def _extract_resources(self, res_dict):
+        """从 /Resources 字典中解析 Font 与 XObject 映射表。"""
+        fonts = {}
+        xobjs = {}
+        if res_dict is None:
+            return fonts, xobjs
+        font_dict = self._resolve_dict_or_ref(res_dict, rb"/Font")
+        if font_dict is not None:
+            for name, ref in re.findall(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+\d+\s+R", font_dict):
+                fonts[name.decode("latin-1")] = self._parse_font_obj(int(ref))
+        xobj_dict = self._resolve_dict_or_ref(res_dict, rb"/XObject")
+        if xobj_dict is not None:
+            for name, ref in re.findall(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+\d+\s+R", xobj_dict):
+                xobjs[name.decode("latin-1")] = int(ref)
+        return fonts, xobjs
+
     def _page_resources(self, page_num):
-        """沿页节点及其 /Parent 链查找并合并当前页可用的字体资源映射。"""
+        """沿页节点及其 /Parent 链查找并合并当前页可用的字体与 XObject 资源映射。"""
         cur = page_num
         chain = []
         visited = set()
         while cur is not None and cur not in visited and cur in self.objs:
             visited.add(cur)
             chain.append(self.objs[cur])
-            m_par = re.search(rb"/Parent\s+(\d+)\s+0\s+R", self.objs[cur])
+            m_par = re.search(rb"/Parent\s+(\d+)\s+\d+\s+R", self.objs[cur])
             cur = int(m_par.group(1)) if m_par else None
 
         fonts = {}
+        xobjs = {}
         for node_body in reversed(chain):
             res_dict = self._resolve_dict_or_ref(node_body, rb"/Resources")
             if res_dict is None:
                 continue
-            font_dict = self._resolve_dict_or_ref(res_dict, rb"/Font")
-            if font_dict is None:
-                continue
-            for name, ref in re.findall(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+0\s+R", font_dict):
-                fonts[name.decode("latin-1")] = self._parse_font_obj(int(ref))
-        return fonts
+            f_map, x_map = self._extract_resources(res_dict)
+            fonts.update(f_map)
+            xobjs.update(x_map)
+        return fonts, xobjs
 
     def _load_fonts(self):
         refs = {}
         for n in sorted(self.objs):
             font_dict = self._resolve_dict_or_ref(self.objs[n], rb"/Font")
             if font_dict is not None:
-                for name, ref in re.findall(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+0\s+R", font_dict):
+                for name, ref in re.findall(rb"/([^\s/()<>[\]{}%]+)\s+(\d+)\s+\d+\s+R", font_dict):
                     refs[name.decode("latin-1")] = int(ref)
         self.fonts = {name: self._parse_font_obj(num) for name, num in refs.items()}
 
@@ -493,13 +509,13 @@ class Pdf:
         arr_body = self._resolve_array_or_ref(page, rb"/Contents")
         if arr_body is not None:
             chunks = []
-            for ref in re.findall(rb"(\d+)\s+0\s+R", arr_body):
+            for ref in re.findall(rb"(\d+)\s+\d+\s+R", arr_body):
                 s = self.stream_of(int(ref))
                 if s:
                     chunks.append(s)
             if chunks:
                 return b"\n".join(chunks).decode("latin-1")
-        c = re.search(rb"/Contents\s+(\d+)\s+0\s+R", page)
+        c = re.search(rb"/Contents\s+(\d+)\s+\d+\s+R", page)
         if not c:
             raise ValueError(f"Page {index + 1}: expected a valid /Contents stream.")
         s = self.stream_of(int(c.group(1)))
@@ -510,119 +526,284 @@ class Pdf:
     def parse_page(self, index):
         """Return dict(segs, rects, fills, glyphs, beziers) for one page."""
         toks = tokenize(self.page_content(index))
-        page_fonts = self._page_resources(self.pages[index])
+        page_fonts, page_xobjs = self._page_resources(self.pages[index])
         if not page_fonts:
             page_fonts = self.fonts
+        runner = _PageStreamRunner(self)
+        runner.exec_tokens(toks, page_fonts, page_xobjs)
+        return {
+            "segs": runner.segs,
+            "rects": runner.rects,
+            "fills": runner.fills,
+            "glyphs": runner.glyphs,
+            "beziers": runner.beziers,
+        }
 
-        ctm = (1, 0, 0, 1, 0, 0)
-        stack = []
-        tm = (1, 0, 0, 1, 0, 0)
-        tlm = tm
-        fname = None
-        fs = 10.0
-        tc = 0.0
-        tw = 0.0
-        th = 1.0
-        tl = 0.0
-        lw = 1.0
-        fill = (0, 0, 0)
-        stroke = (0, 0, 0)
 
-        segs = []      # (p0, p1, linewidth, color)
-        rects = []     # (x, y, w, h, fillcolor)
-        fills = []     # (points, fillcolor)
-        beziers = []   # (p0, c1, c2, p3) in device space
-        glyphs = []
-        subpaths = []
-        cur_sub = []
-        ops = []
-        bt_id = 0
+class _PageStreamRunner:
+    """执行单页 PDF 内容流（含递归 Form XObject）并收集几何与字形输出。"""
 
-        def flush_cur_sub():
-            nonlocal cur_sub
-            if cur_sub:
-                subpaths.append(cur_sub)
-                cur_sub = []
+    def __init__(self, pdf):
+        self.pdf = pdf
+        self.ctm = (1, 0, 0, 1, 0, 0)
+        self.stack = []
+        self.tm = (1, 0, 0, 1, 0, 0)
+        self.tlm = self.tm
+        self.fname = None
+        self.fs = 10.0
+        self.tc = 0.0
+        self.tw = 0.0
+        self.th = 1.0
+        self.tl = 0.0
+        self.lw = 1.0
+        self.fill = (0, 0, 0)
+        self.stroke = (0, 0, 0)
 
-        def close_cur_sub():
-            nonlocal cur_sub
-            if cur_sub:
-                if len(cur_sub) > 1 and cur_sub[-1] != cur_sub[0]:
-                    cur_sub.append(cur_sub[0])
-                subpaths.append(cur_sub)
-                cur_sub = []
+        self.segs = []      # (p0, p1, linewidth, color)
+        self.rects = []     # (x, y, w, h, fillcolor)
+        self.fills = []     # (points, fillcolor)
+        self.beziers = []   # (p0, c1, c2, p3) in device space
+        self.glyphs = []
+        self.subpaths = []
+        self.cur_sub = []
+        self.bt_id = 0
 
-        def record_rect(pts, color):
-            # 将 4/5 顶点的轴对齐矩形同步记录到 rects（兼容 re f / re S 与 m l l l h f/S）
-            if len(pts) in (4, 5):
-                xs = sorted({round(p[0], 3) for p in pts})
-                ys = sorted({round(p[1], 3) for p in pts})
-                if len(xs) == 2 and len(ys) == 2:
-                    w = xs[1] - xs[0]
-                    h = ys[1] - ys[0]
-                    if w > 0 and h > 0:
-                        rects.append((xs[0], ys[0], w, h, color))
+    def _flush_cur_sub(self):
+        if self.cur_sub:
+            self.subpaths.append(self.cur_sub)
+            self.cur_sub = []
 
-        def do_stroke(record_rects=True):
-            flush_cur_sub()
-            for sp in subpaths:
-                if len(sp) >= 2:
-                    pts = [apply(ctm, x, y) for x, y in sp]
-                    for i in range(len(pts) - 1):
-                        segs.append((pts[i], pts[i + 1], lw, stroke))
-                    if record_rects and len(sp) >= 4 and sp[0] == sp[-1]:
-                        record_rect(pts, stroke)
+    def _close_cur_sub(self):
+        if self.cur_sub:
+            if len(self.cur_sub) > 1 and self.cur_sub[-1] != self.cur_sub[0]:
+                self.cur_sub.append(self.cur_sub[0])
+            self.subpaths.append(self.cur_sub)
+            self.cur_sub = []
 
-        def do_fill():
-            flush_cur_sub()
-            for sp in subpaths:
-                if len(sp) >= 3:
-                    pts = [apply(ctm, x, y) for x, y in sp]
-                    fills.append((pts, fill))
-                    record_rect(pts, fill)
+    def _record_axis_aligned_rect(self, pts, color):
+        """将 4/5 顶点的轴对齐矩形同步记录到 rects（兼容 re f/S 与 m l l l h f/S）。"""
+        if len(pts) in (4, 5):
+            xs = sorted({round(p[0], 3) for p in pts})
+            ys = sorted({round(p[1], 3) for p in pts})
+            if len(xs) == 2 and len(ys) == 2:
+                w = xs[1] - xs[0]
+                h = ys[1] - ys[0]
+                if w > 0 and h > 0:
+                    self.rects.append((xs[0], ys[0], w, h, color))
 
-        def emit_code(fd, code):
-            nonlocal tm
-            if code in fd["uni"]:
-                ch = fd["uni"][code]
-            elif not fd["is_type0"]:
-                ch = fd["enc"].get(code, chr(code))
-            else:
-                ch = "\ufffd"
+    def _do_stroke(self, record_rects=True):
+        self._flush_cur_sub()
+        for sp in self.subpaths:
+            if len(sp) >= 2:
+                pts = [apply(self.ctm, x, y) for x, y in sp]
+                for i in range(len(pts) - 1):
+                    self.segs.append((pts[i], pts[i + 1], self.lw, self.stroke))
+                if record_rects and len(sp) >= 4 and sp[0] == sp[-1]:
+                    self._record_axis_aligned_rect(pts, self.stroke)
 
-            trm = mul((fs * th, 0, 0, fs, 0, 0), mul(tm, ctm))
-            eff_size = math.hypot(trm[0], trm[1]) or abs(fs)
-            glyphs.append({
-                "font": fname,
-                "ch": ch,
-                "x": trm[4],
-                "y": trm[5],
-                "size": eff_size,
-                "bt": bt_id,
-            })
-            w = fd["widths"].get(code, fd["default_width"])
-            adv = (w / 1000.0 * fs + tc + (tw if ch == " " else 0.0)) * th
-            tm = mul((1, 0, 0, 1, adv, 0), tm)
+    def _do_fill(self):
+        self._flush_cur_sub()
+        for sp in self.subpaths:
+            if len(sp) >= 3:
+                pts = [apply(self.ctm, x, y) for x, y in sp]
+                self.fills.append((pts, self.fill))
+                self._record_axis_aligned_rect(pts, self.fill)
 
-        def emit_text_ops():
-            nonlocal tm
-            fd = page_fonts.get(fname) or self.fonts.get(fname) or {
-                "uni": {}, "enc": {}, "widths": {},
-                "default_width": 500.0, "is_type0": False, "code_bytes": 1,
-            }
-            for kind, val in ops:
-                if kind == "hex":
-                    step = 4 if (fd["is_type0"] or fd["code_bytes"] >= 2) else 2
-                    for i in range(0, len(val) - step + 1, step):
-                        emit_code(fd, int(val[i:i + step], 16))
-                elif kind == "str":
+    def _emit_code(self, fd, code):
+        if code in fd["uni"]:
+            ch = fd["uni"][code]
+        elif not fd["is_type0"]:
+            ch = fd["enc"].get(code, chr(code))
+        else:
+            ch = "\ufffd"
+
+        trm = mul((self.fs * self.th, 0, 0, self.fs, 0, 0), mul(self.tm, self.ctm))
+        eff_size = math.hypot(trm[0], trm[1]) or abs(self.fs)
+        self.glyphs.append({
+            "font": self.fname,
+            "ch": ch,
+            "x": trm[4],
+            "y": trm[5],
+            "size": eff_size,
+            "bt": self.bt_id,
+        })
+        w = fd["widths"].get(code, fd["default_width"])
+        adv = (w / 1000.0 * self.fs + self.tc + (self.tw if ch == " " else 0.0)) * self.th
+        self.tm = mul((1, 0, 0, 1, adv, 0), self.tm)
+
+    def _emit_text_ops(self, cur_ops, cur_fonts):
+        fd = cur_fonts.get(self.fname) or self.pdf.fonts.get(self.fname) or {
+            "uni": {}, "enc": {}, "widths": {},
+            "default_width": 500.0, "is_type0": False, "code_bytes": 1,
+        }
+        cbytes = max(1, int(fd.get("code_bytes", 1)))
+        for kind, val in cur_ops:
+            if kind == "hex":
+                step = cbytes * 2
+                for i in range(0, len(val) - step + 1, step):
+                    self._emit_code(fd, int(val[i:i + step], 16))
+            elif kind == "str":
+                if fd["is_type0"] and cbytes >= 2:
+                    raw_b = val.encode("latin-1", errors="replace")
+                    for i in range(0, len(raw_b) - cbytes + 1, cbytes):
+                        self._emit_code(fd, int.from_bytes(raw_b[i:i + cbytes], "big"))
+                else:
                     for ch_raw in val:
-                        emit_code(fd, ord(ch_raw))
-                elif kind == "num":
-                    adv = (-val / 1000.0) * fs * th
-                    tm = mul((1, 0, 0, 1, adv, 0), tm)
+                        self._emit_code(fd, ord(ch_raw))
+            elif kind == "num":
+                adv = (-val / 1000.0) * self.fs * self.th
+                self.tm = mul((1, 0, 0, 1, adv, 0), self.tm)
 
-        for tok, kind in toks:
+    def _handle_text_op(self, op, nums, names, ops, cur_fonts):
+        if op == "BT":
+            self.bt_id += 1
+            self.tm = (1, 0, 0, 1, 0, 0)
+            self.tlm = self.tm
+        elif op == "Tc" and nums:
+            self.tc = nums[-1]
+        elif op == "Tw" and nums:
+            self.tw = nums[-1]
+        elif op == "Tz" and nums:
+            self.th = nums[-1] / 100.0
+        elif op == "TL" and nums:
+            self.tl = nums[-1]
+        elif op == "Tf":
+            if nums:
+                self.fs = nums[-1]
+            if names:
+                self.fname = names[-1]
+        elif op == "Tm" and len(nums) >= 6:
+            self.tm = tuple(nums[-6:])
+            self.tlm = self.tm
+        elif op == "Td" and len(nums) >= 2:
+            self.tm = mul((1, 0, 0, 1, nums[-2], nums[-1]), self.tlm)
+            self.tlm = self.tm
+        elif op == "TD" and len(nums) >= 2:
+            self.tl = -nums[-1]
+            self.tm = mul((1, 0, 0, 1, nums[-2], nums[-1]), self.tlm)
+            self.tlm = self.tm
+        elif op == "T*":
+            self.tm = mul((1, 0, 0, 1, 0, -self.tl), self.tlm)
+            self.tlm = self.tm
+        elif op in ("Tj", "TJ"):
+            self._emit_text_ops(ops, cur_fonts)
+        elif op == "'":
+            self.tm = mul((1, 0, 0, 1, 0, -self.tl), self.tlm)
+            self.tlm = self.tm
+            self._emit_text_ops(ops, cur_fonts)
+        elif op == '"':
+            if len(nums) >= 2:
+                self.tw, self.tc = nums[-2], nums[-1]
+            self.tm = mul((1, 0, 0, 1, 0, -self.tl), self.tlm)
+            self.tlm = self.tm
+            self._emit_text_ops(ops, cur_fonts)
+
+    def _handle_path_op(self, op, nums):
+        if op == "re" and len(nums) >= 4:
+            self._flush_cur_sub()
+            x, y, w, h = nums[-4:]
+            self.subpaths.append([
+                (x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y),
+            ])
+        elif op == "m" and len(nums) >= 2:
+            self._flush_cur_sub()
+            self.cur_sub = [(nums[-2], nums[-1])]
+        elif op == "l" and len(nums) >= 2:
+            self.cur_sub.append((nums[-2], nums[-1]))
+        elif op == "c" and len(nums) >= 6:
+            x1, y1, x2, y2, x3, y3 = nums[-6:]
+            p0 = apply(self.ctm, *self.cur_sub[-1]) if self.cur_sub else (0.0, 0.0)
+            self.beziers.append(
+                (p0, apply(self.ctm, x1, y1), apply(self.ctm, x2, y2), apply(self.ctm, x3, y3))
+            )
+            self.cur_sub.append((x3, y3))
+        elif op == "v" and len(nums) >= 4:
+            x2, y2, x3, y3 = nums[-4:]
+            p0_raw = self.cur_sub[-1] if self.cur_sub else (0.0, 0.0)
+            p0 = apply(self.ctm, *p0_raw)
+            self.beziers.append((p0, p0, apply(self.ctm, x2, y2), apply(self.ctm, x3, y3)))
+            self.cur_sub.append((x3, y3))
+        elif op == "y" and len(nums) >= 4:
+            x1, y1, x3, y3 = nums[-4:]
+            p0 = apply(self.ctm, *self.cur_sub[-1]) if self.cur_sub else (0.0, 0.0)
+            p3 = apply(self.ctm, x3, y3)
+            self.beziers.append((p0, apply(self.ctm, x1, y1), p3, p3))
+            self.cur_sub.append((x3, y3))
+        elif op == "h":
+            self._close_cur_sub()
+        elif op == "S":
+            self._do_stroke()
+            self.subpaths = []
+        elif op == "s":
+            self._close_cur_sub()
+            self._do_stroke()
+            self.subpaths = []
+        elif op in ("f", "F", "f*"):
+            self._do_fill()
+            self.subpaths = []
+        elif op in ("B", "B*"):
+            self._do_fill()
+            self._do_stroke(record_rects=False)
+            self.subpaths = []
+        elif op in ("b", "b*"):
+            self._close_cur_sub()
+            self._do_fill()
+            self._do_stroke(record_rects=False)
+            self.subpaths = []
+        elif op == "n":
+            self.subpaths = []
+            self.cur_sub = []
+
+    def _exec_form_xobject(self, name, cur_fonts, cur_xobjs, depth, active_xobjs):
+        xobj_id = cur_xobjs.get(name)
+        if xobj_id is None or depth >= 8 or xobj_id in active_xobjs:
+            return
+        xbody = self.pdf.objs.get(xobj_id, b"")
+        xhead = xbody.split(b"stream", 1)[0]
+        if not re.search(rb"/Subtype\s*/Form\b", xhead):
+            return
+        xstream = self.pdf.stream_of(xobj_id)
+        if not xstream:
+            return
+        form_matrix = (1, 0, 0, 1, 0, 0)
+        m_arr = self.pdf._resolve_array_or_ref(xhead, rb"/Matrix")
+        if m_arr is not None:
+            m_nums = [float(v) for v in re.findall(rb"-?\d+(?:\.\d+)?", m_arr)]
+            if len(m_nums) >= 6:
+                form_matrix = tuple(m_nums[:6])
+        sub_fonts = dict(cur_fonts)
+        sub_xobjs = dict(cur_xobjs)
+        sub_res = self.pdf._resolve_dict_or_ref(xhead, rb"/Resources")
+        if sub_res is not None:
+            sf, sx = self.pdf._extract_resources(sub_res)
+            sub_fonts.update(sf)
+            sub_xobjs.update(sx)
+        saved = (
+            self.ctm, self.lw, self.fs, self.fname, self.fill, self.stroke,
+            self.tc, self.tw, self.th, self.tl, self.tm, self.tlm,
+            self.subpaths, self.cur_sub,
+        )
+        self.ctm = mul(form_matrix, self.ctm)
+        self.subpaths = []
+        self.cur_sub = []
+        try:
+            self.exec_tokens(
+                tokenize(xstream.decode("latin-1")),
+                sub_fonts,
+                sub_xobjs,
+                depth + 1,
+                active_xobjs | {xobj_id},
+            )
+        finally:
+            (
+                self.ctm, self.lw, self.fs, self.fname, self.fill, self.stroke,
+                self.tc, self.tw, self.th, self.tl, self.tm, self.tlm,
+                self.subpaths, self.cur_sub,
+            ) = saved
+
+    def exec_tokens(self, cur_toks, cur_fonts, cur_xobjs, depth=0, active_xobjs=frozenset()):
+        ops = []
+        for tok, kind in cur_toks:
             if kind != "op":
                 if kind != "arr":
                     ops.append((kind, tok))
@@ -632,136 +813,37 @@ class Pdf:
             names = [o[1] for o in ops if o[0] == "name"]
 
             if op == "q":
-                stack.append((ctm, lw, fs, fname, fill, stroke, tc, tw, th, tl))
+                self.stack.append((
+                    self.ctm, self.lw, self.fs, self.fname, self.fill, self.stroke,
+                    self.tc, self.tw, self.th, self.tl,
+                ))
             elif op == "Q":
-                if stack:
-                    ctm, lw, fs, fname, fill, stroke, tc, tw, th, tl = stack.pop()
-            elif op == "cm":
-                if len(nums) >= 6:
-                    ctm = mul(tuple(nums[-6:]), ctm)
-            elif op == "w":
-                if nums:
-                    lw = nums[-1]
+                if self.stack:
+                    (
+                        self.ctm, self.lw, self.fs, self.fname, self.fill, self.stroke,
+                        self.tc, self.tw, self.th, self.tl,
+                    ) = self.stack.pop()
+            elif op == "cm" and len(nums) >= 6:
+                self.ctm = mul(tuple(nums[-6:]), self.ctm)
+            elif op == "w" and nums:
+                self.lw = nums[-1]
             elif op in ("sc", "scn", "rg", "g"):
                 if len(nums) >= 3:
-                    fill = tuple(int(255 * v) for v in nums[-3:])
+                    self.fill = tuple(int(255 * v) for v in nums[-3:])
                 elif len(nums) == 1:
-                    fill = (int(255 * nums[-1]),) * 3
+                    self.fill = (int(255 * nums[-1]),) * 3
             elif op in ("SC", "SCN", "RG", "G"):
                 if len(nums) >= 3:
-                    stroke = tuple(int(255 * v) for v in nums[-3:])
+                    self.stroke = tuple(int(255 * v) for v in nums[-3:])
                 elif len(nums) == 1:
-                    stroke = (int(255 * nums[-1]),) * 3
-            elif op == "BT":
-                bt_id += 1
-                tm = (1, 0, 0, 1, 0, 0)
-                tlm = tm
-            elif op == "Tc":
-                if nums:
-                    tc = nums[-1]
-            elif op == "Tw":
-                if nums:
-                    tw = nums[-1]
-            elif op == "Tz":
-                if nums:
-                    th = nums[-1] / 100.0
-            elif op == "TL":
-                if nums:
-                    tl = nums[-1]
-            elif op == "Tf":
-                if nums:
-                    fs = nums[-1]
-                if names:
-                    fname = names[-1]
-            elif op == "Tm":
-                if len(nums) >= 6:
-                    tm = tuple(nums[-6:])
-                    tlm = tm
-            elif op == "Td":
-                if len(nums) >= 2:
-                    tm = mul((1, 0, 0, 1, nums[-2], nums[-1]), tlm)
-                    tlm = tm
-            elif op == "TD":
-                if len(nums) >= 2:
-                    tl = -nums[-1]
-                    tm = mul((1, 0, 0, 1, nums[-2], nums[-1]), tlm)
-                    tlm = tm
-            elif op == "T*":
-                tm = mul((1, 0, 0, 1, 0, -tl), tlm)
-                tlm = tm
-            elif op in ("Tj", "TJ"):
-                emit_text_ops()
-            elif op == "'":
-                tm = mul((1, 0, 0, 1, 0, -tl), tlm)
-                tlm = tm
-                emit_text_ops()
-            elif op == '"':
-                if len(nums) >= 2:
-                    tw, tc = nums[-2], nums[-1]
-                tm = mul((1, 0, 0, 1, 0, -tl), tlm)
-                tlm = tm
-                emit_text_ops()
-            elif op == "re":
-                if len(nums) >= 4:
-                    flush_cur_sub()
-                    x, y, w, h = nums[-4:]
-                    subpaths.append([
-                        (x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y),
-                    ])
-            elif op == "m":
-                if len(nums) >= 2:
-                    flush_cur_sub()
-                    cur_sub = [(nums[-2], nums[-1])]
-            elif op == "l":
-                if len(nums) >= 2:
-                    cur_sub.append((nums[-2], nums[-1]))
-            elif op == "c":
-                if len(nums) >= 6:
-                    x1, y1, x2, y2, x3, y3 = nums[-6:]
-                    p0 = apply(ctm, *cur_sub[-1]) if cur_sub else (0.0, 0.0)
-                    beziers.append((p0, apply(ctm, x1, y1), apply(ctm, x2, y2), apply(ctm, x3, y3)))
-                    cur_sub.append((x3, y3))
-            elif op == "v":
-                if len(nums) >= 4:
-                    x2, y2, x3, y3 = nums[-4:]
-                    p0_raw = cur_sub[-1] if cur_sub else (0.0, 0.0)
-                    p0 = apply(ctm, *p0_raw)
-                    beziers.append((p0, p0, apply(ctm, x2, y2), apply(ctm, x3, y3)))
-                    cur_sub.append((x3, y3))
-            elif op == "y":
-                if len(nums) >= 4:
-                    x1, y1, x3, y3 = nums[-4:]
-                    p0 = apply(ctm, *cur_sub[-1]) if cur_sub else (0.0, 0.0)
-                    p3 = apply(ctm, x3, y3)
-                    beziers.append((p0, apply(ctm, x1, y1), p3, p3))
-                    cur_sub.append((x3, y3))
-            elif op == "h":
-                close_cur_sub()
-            elif op == "S":
-                do_stroke()
-                subpaths = []
-            elif op == "s":
-                close_cur_sub()
-                do_stroke()
-                subpaths = []
-            elif op in ("f", "F", "f*"):
-                do_fill()
-                subpaths = []
-            elif op in ("B", "B*"):
-                do_fill()
-                do_stroke(record_rects=False)
-                subpaths = []
-            elif op in ("b", "b*"):
-                close_cur_sub()
-                do_fill()
-                do_stroke(record_rects=False)
-                subpaths = []
-            elif op == "n":
-                subpaths = []
-                cur_sub = []
+                    self.stroke = (int(255 * nums[-1]),) * 3
+            elif op in ("BT", "Tc", "Tw", "Tz", "TL", "Tf", "Tm", "Td", "TD", "T*", "Tj", "TJ", "'", '"'):
+                self._handle_text_op(op, nums, names, ops, cur_fonts)
+            elif op in ("re", "m", "l", "c", "v", "y", "h", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"):
+                self._handle_path_op(op, nums)
+            elif op == "Do" and names:
+                self._exec_form_xobject(names[-1], cur_fonts, cur_xobjs, depth, active_xobjs)
             ops = []
-
-        return {"segs": segs, "rects": rects, "fills": fills, "glyphs": glyphs, "beziers": beziers}
 
 
 # --------------------------------------------------------------------------

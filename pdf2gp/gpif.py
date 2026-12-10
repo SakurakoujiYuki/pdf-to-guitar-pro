@@ -4,6 +4,34 @@ from xml.sax.saxutils import escape
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+# 标准泛音节点到半音偏移映射表（Guitar Pro 常见泛音节点品距/位置）
+_HARMONIC_NODE_OFFSETS = (
+    (12.0, 12),   # 12 品：高 1 八度
+    (7.0, 19),    # 7 品：八度 + 纯五度
+    (19.0, 19),   # 19 品：八度 + 纯五度
+    (5.0, 24),    # 5 品：高 2 八度
+    (24.0, 24),   # 24 品：高 2 八度
+    (4.0, 28),    # 4 品：2 八度 + 大三度
+    (9.0, 28),    # 9 品：2 八度 + 大三度
+    (16.0, 28),   # 16 品：2 八度 + 大三度
+    (3.2, 31),    # 3.2 品：2 八度 + 纯五度
+    (3.0, 31),    # 3 品：2 八度 + 纯五度
+    (2.7, 34),    # 2.7 品：2 八度 + 小七度
+    (2.4, 36),    # 2.4 品：高 3 八度
+    (2.0, 36),    # 2 品：高 3 八度
+)
+
+
+def _harmonic_semitone_shift(harmonic_fret):
+    """根据泛音节点品距计算发声半音偏移量，未知节点安全回退 0。"""
+    if not harmonic_fret or harmonic_fret <= 0:
+        return 0
+    val = float(harmonic_fret)
+    nearest_node, semitones = min(_HARMONIC_NODE_OFFSETS, key=lambda item: abs(item[0] - val))
+    if abs(nearest_node - val) <= 0.45:
+        return semitones
+    return 0
+
 
 def midi_to_pitch(m):
     step = NAMES[m % 12]
@@ -108,14 +136,22 @@ class Builder:
 
     def add_note(self, n, tuning, pm=False):
         pdf_string = n["string"]          # 1 = highest string (top tab line)
-        # Guitar Pro stores strings 0-based: String 0 = 6th (lowest), String 5 = 1st.
-        gp_string = 6 - pdf_string
+        # Guitar Pro stores strings 0-based: String 0 = lowest, String N-1 = 1st.
+        n_strings = len(tuning)
+        gp_string = n_strings - pdf_string
+        if not 0 <= gp_string < n_strings:
+            raise ValueError(f"String {pdf_string} out of range for {n_strings}-string tuning.")
         fret = int(n["text"])
-        # <Pitches> / tuning order is String 0 -> String 5 (lowest -> highest)
+        # <Pitches> / tuning order is String 0 -> String N-1 (lowest -> highest)
         open_midi = tuning[gp_string]
         midi = open_midi + fret
-        harm_shift = 12 if (n.get("harmonic_type") != "Natural" and n.get("harmonic_fret") == 12) else 0
-        step, acc, octv = midi_to_pitch(midi + harm_shift)
+        harm_fret = n.get("harmonic_fret")
+        harm_shift = _harmonic_semitone_shift(harm_fret) if harm_fret else 0
+        if n.get("harmonic_type") == "Natural":
+            sounding_midi = open_midi + harm_shift if harm_shift else midi
+        else:
+            sounding_midi = midi + harm_shift
+        step, acc, octv = midi_to_pitch(sounding_midi)
         nid = len(self.notes)
         muted = '         <Property name="Muted"><Enable />\n</Property>\n' if n.get("dead") else ""
         pm = pm or bool(n.get("pm"))
@@ -203,15 +239,21 @@ class Builder:
                     beat_ids.append(bid)
                 voices.append('        <Voice id="%d">\n<Beats>%s</Beats>\n</Voice>\n'
                               % (voice_id, " ".join(str(x) for x in beat_ids)))
-                bars.append('        <Bar id="%d">\n<Clef>G2</Clef>\n<Voices>%d -1 -1 -1</Voices>\n</Bar>\n'
-                            % (bar_id, voice_id))
+                clef = self.tracks[t].get("clef", "G2")
+                bars.append('        <Bar id="%d">\n<Clef>%s</Clef>\n<Voices>%d -1 -1 -1</Voices>\n</Bar>\n'
+                            % (bar_id, clef, voice_id))
                 bids.append(bar_id)
             section = self.tracks[0]["measures"][m].get("section")
             section_xml = f"<Section><Letter>{escape(section)}</Letter><Text /></Section>\n" if section else ""
+            triplet_feel = self.tracks[0]["measures"][m].get("triplet_feel")
+            triplet_feel_xml = f"<TripletFeel>{escape(triplet_feel)}</TripletFeel>\n" if triplet_feel else ""
+            raw_key = int(self.tracks[0]["measures"][m].get("key_sig", 0) or 0)
+            key_sig = max(-7, min(7, raw_key))
+            transpose_as = "Flats" if key_sig < 0 else "Sharps"
             masterbars.append(
-                '        <MasterBar>\n<Key>\n<AccidentalCount>0</AccidentalCount>\n<Mode>Major</Mode>\n'
-                f'<TransposeAs>Sharps</TransposeAs>\n</Key>\n<Time>{num}/{den}</Time>\n{section_xml}<Bars>%s</Bars>\n</MasterBar>\n'
-                % " ".join(str(b) for b in bids))
+                '        <MasterBar>\n<Key>\n<AccidentalCount>%d</AccidentalCount>\n<Mode>Major</Mode>\n'
+                '<TransposeAs>%s</TransposeAs>\n</Key>\n<Time>%d/%d</Time>\n%s%s<Bars>%s</Bars>\n</MasterBar>\n'
+                % (key_sig, transpose_as, num, den, triplet_feel_xml, section_xml, " ".join(str(b) for b in bids)))
         rhythms = []
         for (notevalue, dot, tuplet), rid in sorted(self.rhythms.items(), key=lambda kv: kv[1]):
             extra = ""

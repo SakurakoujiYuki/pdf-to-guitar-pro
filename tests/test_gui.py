@@ -12,7 +12,6 @@ from pdf2gp.gui import (
     _WindowsFileDrop,
     apply_probe_to_item,
     create_batch_item,
-    default_output,
     format_batch_status,
     format_item_summary,
     format_probe_status,
@@ -22,11 +21,9 @@ from pdf2gp.gui import (
     merge_batch_paths,
     next_free_output,
     parse_tuning,
-    pick_dropped_pdf,
     pick_dropped_pdfs,
     plan_batch_output_path,
     resolve_item_output_dir,
-    resolve_probed_meta,
     shorten_path,
     validate_item_for_convert,
 )
@@ -34,28 +31,19 @@ from pdf2gp.probe import ScoreInfo
 
 
 class GuiHelpersTest(unittest.TestCase):
-    def test_next_free_output_and_default_output(self):
+    def test_next_free_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            pdf = root / "song.pdf"
-            pdf.write_bytes(b"%PDF-1.4\n%%EOF")
-
             target = root / "song.gp"
             self.assertEqual(next_free_output(target), target)
 
-            first = default_output(pdf)
-            self.assertEqual(first, target)
+            target.write_bytes(b"existing")
+            first_free = next_free_output(target)
+            self.assertEqual(first_free, root / "song (1).gp")
 
-            first.write_bytes(b"existing")
-            second = default_output(pdf)
-            self.assertEqual(second, root / "song (1).gp")
-            self.assertEqual(next_free_output(first), root / "song (1).gp")
-
-            second.write_bytes(b"existing-1")
+            first_free.write_bytes(b"existing-1")
             # 已存在 "song (1).gp" 时应返回 "song (2).gp"，而非 "song (1) (1).gp"
-            self.assertEqual(next_free_output(second), root / "song (2).gp")
-            third = default_output(str(pdf))
-            self.assertEqual(third, root / "song (2).gp")
+            self.assertEqual(next_free_output(first_free), root / "song (2).gp")
 
     def test_tuning_presets_and_parse_tuning(self):
         self.assertEqual(TUNING_PRESETS["标准 E"], (40, 45, 50, 55, 59, 64))
@@ -108,32 +96,6 @@ class GuiHelpersTest(unittest.TestCase):
         msg, raw = friendly_error(KeyError("missing"))
         self.assertIn("异常", msg)
         self.assertIn("KeyError", raw)
-
-    def test_pick_dropped_pdf(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dir_pdf = root / "folder.pdf"
-            dir_pdf.mkdir()
-            txt = root / "notes.txt"
-            txt.write_text("hello", encoding="utf-8")
-            first_pdf = root / "Song.PDF"
-            first_pdf.write_bytes(b"%PDF-1.4\n%%EOF")
-            second_pdf = root / "Another.pdf"
-            second_pdf.write_bytes(b"%PDF-1.4\n%%EOF")
-
-            # 忽略同名 .pdf 目录和非 PDF 文件，返回第一个 .pdf（不区分大小写）
-            picked = pick_dropped_pdf([dir_pdf, txt, first_pdf, second_pdf])
-            self.assertEqual(picked, first_pdf)
-
-            # 全为非 PDF 或目录时返回 None
-            self.assertIsNone(pick_dropped_pdf([]))
-            self.assertIsNone(pick_dropped_pdf(["", dir_pdf, txt, root / "cover.png"]))
-
-            # 也支持按路径字符串后缀筛选
-            self.assertEqual(
-                pick_dropped_pdf(["readme.md", "tab_score.Pdf"]),
-                Path("tab_score.Pdf"),
-            )
 
     def test_match_tuning_preset_and_format_probe_status(self):
         self.assertEqual(match_tuning_preset((40, 45, 50, 55, 59, 64)), "标准 E")
@@ -201,46 +163,6 @@ class GuiHelpersTest(unittest.TestCase):
             ("4/4（默认）", "按原谱自动识别，支持 3/4、6/8、12/8 及中途变拍"),
         )
 
-    def test_resolve_probed_meta(self):
-        # 1) 首次导入自动填入曲名与艺人
-        self.assertEqual(
-            resolve_probed_meta(
-                "file_stem",
-                "",
-                "file_stem",
-                "",
-                "file_stem",
-                ScoreInfo(1, 180, None, "Fuwa Fuwa Time", "K-ON"),
-            ),
-            ("Fuwa Fuwa Time", "K-ON", "Fuwa Fuwa Time", "K-ON"),
-        )
-
-        # 2) 切换到无页眉作者的新 PDF：标题回退为新文件名，旧自动艺人清空
-        self.assertEqual(
-            resolve_probed_meta(
-                "Fuwa Fuwa Time",
-                "K-ON",
-                "Fuwa Fuwa Time",
-                "K-ON",
-                "two-bars",
-                ScoreInfo(2, None, None, None, None),
-            ),
-            ("two-bars", "", "two-bars", ""),
-        )
-
-        # 3) 用户已手动改写标题或艺人时，不被自动探测覆盖
-        self.assertEqual(
-            resolve_probed_meta(
-                "My Custom Title",
-                "My Custom Artist",
-                "Fuwa Fuwa Time",
-                "K-ON",
-                "louder_file",
-                ScoreInfo(1, 195, None, "LOUDER", "Roselia"),
-            ),
-            ("My Custom Title", "My Custom Artist", "LOUDER", "Roselia"),
-        )
-
     def test_windows_file_drop_decouples_wndproc_from_tk_calls(self):
         """拖放回调入队与 WM_DESTROY 卸载绝不能直接调用 Tk API，应由主循环轮询派发。"""
 
@@ -291,7 +213,7 @@ class GuiHelpersTest(unittest.TestCase):
         # WM_DESTROY 阶段的纯 Win32 卸载不得调用 root.after_cancel
         fake_root.forbid_tk = True
         drop._uninstall_win32()
-        self.assertFalse(drop.installed)
+        self.assertFalse(drop._installed)
         self.assertEqual(fake_root.cancel_calls, [])
 
         # Tk 侧 uninstall() 负责取消尚未触发的 after 轮询定时器
@@ -326,7 +248,6 @@ class GuiHelpersTest(unittest.TestCase):
             )
             # 文件夹仅展开直接子级 .pdf 且按文件名不区分大小写排序；重复路径保留首次顺序
             self.assertEqual(picked, [direct_pdf, song_a, song_b])
-            self.assertEqual(pick_dropped_pdf([dir_pdf, note_txt, direct_pdf, folder]), direct_pdf)
             self.assertEqual(pick_dropped_pdfs([]), [])
 
     def test_merge_batch_paths_deduplicates_existing(self):
@@ -477,3 +398,56 @@ class GuiHelpersTest(unittest.TestCase):
         self.assertIn("4/4", summary)
         self.assertIn("190 BPM", summary)
         self.assertIn("Drop C", summary)
+
+    def test_multi_string_and_per_track_tuning_in_gui_helpers(self):
+        # expected_strings=None 支持 4..8 弦，拒绝 3 弦或 9 弦
+        self.assertEqual(parse_tuning("28 33 38 43", expected_strings=None), [28, 33, 38, 43])
+        self.assertEqual(parse_tuning("35 40 45 50 55 59 64", expected_strings=None), [35, 40, 45, 50, 55, 59, 64])
+        with self.assertRaises(ValueError):
+            parse_tuning("28 33 38", expected_strings=None)
+
+        # 新版多弦布局报错文案友好翻译
+        msg, _ = friendly_error(ValueError("Page 2: cannot locate the requested TAB layout."))
+        self.assertIn("第 2 页", msg)
+        self.assertIn("调整轨数设置", msg)
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "band.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+            item = create_batch_item(1, pdf)
+            info = ScoreInfo(
+                tracks=2,
+                tempo=130,
+                tuning=(38, 45, 50, 55, 59, 64),
+                track_tunings=((38, 45, 50, 55, 59, 64), (28, 33, 38, 43)),
+                track_string_counts=(6, 4),
+            )
+            apply_probe_to_item(item, info)
+            self.assertEqual(item.track_tunings, ((38, 45, 50, 55, 59, 64), (28, 33, 38, 43)))
+            self.assertEqual(item.track_string_counts, (6, 4))
+
+            # 4 弦贝斯纯调弦可通过 validate_item_for_convert 校验
+            item_bass = create_batch_item(2, pdf)
+            apply_probe_to_item(
+                item_bass,
+                ScoreInfo(tracks=1, tempo=110, tuning=(28, 33, 38, 43), track_string_counts=(4,)),
+            )
+            _, _, _, _, _, bass_tuning, _, _, _ = validate_item_for_convert(item_bass, None)
+            self.assertEqual(bass_tuning, [28, 33, 38, 43])
+
+    def test_gui_model_has_no_tkinter_dependency(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import sys, pdf2gp.gui.model; assert 'tkinter' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)

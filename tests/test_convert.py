@@ -158,7 +158,7 @@ class ConversionTest(unittest.TestCase):
                 173,
                 1701,
                 20,
-                188,
+                219,
                 14,
                 246,
                 0,
@@ -352,6 +352,60 @@ class ConversionTest(unittest.TestCase):
             bar_beat_rhythms(god_knows, 168),
             [(("Eighth", None), [21]), (("Eighth", None), [21]), (("Half", None), [21]), (("Quarter", None), [0, 0])],
         )
+        # God Knows Bar 30-32: 高位置 P.M. 与延续线精确覆盖 Bar 30-31 全拍及 Bar 32 前 15 音
+        god_nmap = {n.attrib["id"]: n for n in god_knows.findall("Notes/Note")}
+        god_bmap = {b.attrib["id"]: (b.findtext("Notes") or "").split() for b in god_knows.findall("Beats/Beat")}
+        god_vmap = {v.attrib["id"]: (v.findtext("Beats") or "").split() for v in god_knows.findall("Voices/Voice")}
+        god_barmap = {b.attrib["id"]: (b.findtext("Voices") or "").split()[0] for b in god_knows.findall("Bars/Bar")}
+        god_mbs = god_knows.findall("MasterBars/MasterBar")
+
+        def bar_pm_flags(bar_num):
+            v_id = god_barmap[god_mbs[bar_num - 1].findtext("Bars").split()[0]]
+            return [
+                god_nmap[nid].find("Properties/Property[@name='PalmMuted']/Enable") is not None
+                for bid in god_vmap[v_id]
+                for nid in god_bmap[bid]
+            ]
+
+        self.assertEqual(bar_pm_flags(30), [True] * 8)
+        self.assertEqual(bar_pm_flags(31), [True] * 8)
+        self.assertEqual(bar_pm_flags(32), [True] * 15 + [False] * 9)
+
+        # God Knows Bar 83: 二分制音 X 自动消歧为 Half，保住前方 16 分三连音、八分音符与完整 H/P 连音链
+        self.assertEqual(
+            bar_beat_rhythms(god_knows, 83),
+            [(("16th", (3, 2)), [14]), (("16th", (3, 2)), [12]), (("16th", (3, 2)), [11]),
+             (("16th", (3, 2)), [14]), (("16th", (3, 2)), [12]), (("16th", (3, 2)), [11]),
+             (("Eighth", None), [9]), (("Eighth", None), [11]), (("Half", None), [0, 0])],
+        )
+        b83_hopos = [
+            (
+                god_nmap[nid].find("Properties/Property[@name='HopoOrigin']/Enable") is not None,
+                god_nmap[nid].find("Properties/Property[@name='HopoDestination']/Enable") is not None,
+            )
+            for bid in god_vmap[god_barmap[god_mbs[82].findtext("Bars").split()[0]]]
+            for nid in god_bmap[bid]
+        ]
+        self.assertEqual(
+            b83_hopos[:8],
+            [(True, False), (True, True), (True, True), (True, True), (True, True), (False, True), (True, False), (False, True)],
+        )
+
+        # 验证三首配对五线谱曲谱的自动调号识别与中途转调输出
+        lost_keys = [
+            (mb.findtext("Key/AccidentalCount"), mb.findtext("Key/TransposeAs"))
+            for mb in scores["Lost one的号哭 Final 吉他.pdf"].findall("MasterBars/MasterBar")
+        ]
+        self.assertEqual(set(lost_keys), {("1", "Sharps")})
+
+        hana_mbs = hana.findall("MasterBars/MasterBar")
+        self.assertEqual((hana_mbs[0].findtext("Key/AccidentalCount"), hana_mbs[0].findtext("Key/TransposeAs")), ("-4", "Flats"))
+        self.assertEqual((hana_mbs[28].findtext("Key/AccidentalCount"), hana_mbs[28].findtext("Key/TransposeAs")), ("3", "Sharps"))
+
+        god_mbs = god_knows.findall("MasterBars/MasterBar")
+        self.assertEqual((god_mbs[0].findtext("Key/AccidentalCount"), god_mbs[0].findtext("Key/TransposeAs")), ("4", "Sharps"))
+        self.assertEqual((god_mbs[134].findtext("Key/AccidentalCount"), god_mbs[134].findtext("Key/TransposeAs")), ("6", "Sharps"))
+        self.assertEqual((god_mbs[170].findtext("Key/AccidentalCount"), god_mbs[170].findtext("Key/TransposeAs")), ("0", "Sharps"))
 
     def test_three_track_pdf_conversion_and_midi_channels(self):
         # 构造一个 3 轨吉他六线谱 PDF（全音符，各轨不同品位 3 / 5 / 7），验证 --tracks 3 端到端转换
@@ -538,3 +592,118 @@ class ConversionTest(unittest.TestCase):
             self.assertEqual(score.findtext("Tracks/Track/Sounds/Sound/Name"), "Distortion Guitar")
             self.assertEqual(score.findtext("Tracks/Track/Staves/Staff/Properties/Property[@name='FretCount']/Number"), "27")
             self.assertEqual(score.findtext("Notes/Note/Properties/Property[@name='Fret']/Fret"), "27")
+
+    def test_mixed_guitar_and_bass_per_track_tuning_cli(self):
+        # 构造 6 弦吉他 (Drop D: 38 45 50 55 59 64) + 4 弦贝斯 (标准 E: 28 33 38 43) 双轨合成 PDF
+        cmds = [
+            "60.0 540.0 m 60.0 692.0 l S",
+            "540.0 540.0 m 540.0 692.0 l S",
+        ]
+        # 顶轨 6 弦吉他 (y0=660) + 品位 2 在 6 弦 -> MIDI 38+2=40 (E2), GP String=0
+        for s in range(6):
+            y = 660.0 + s * 6.4
+            cmds.append(f"60.0 {y:.1f} m 540.0 {y:.1f} l S")
+        cmds.append("BT /TT1 8 Tf 35.0 672.0 Td (Dist. Guit.) Tj ET")
+        cmds.append("BT /TT1 8 Tf 150.0 657.8 Td (2) Tj ET")
+
+        # 底轨 4 弦贝斯 (y0=540) + 品位 5 在 4 弦 -> MIDI 28+5=33 (A1), GP String=0
+        for s in range(4):
+            y = 540.0 + s * 8.0
+            cmds.append(f"60.0 {y:.1f} m 540.0 {y:.1f} l S")
+        cmds.append("BT /TT1 8 Tf 35.0 550.0 Td (Picked Bass) Tj ET")
+        cmds.append("BT /TT1 8 Tf 150.0 537.8 Td (5) Tj ET")
+
+        compressed = zlib.compress("\n".join(cmds).encode("ascii"))
+        pdf_bytes = (
+            b"%PDF-1.4\n"
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n"
+            b"3 0 obj\n<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding >>\nendobj\n"
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /TT1 3 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+            b"5 0 obj\n<< /Length " + str(len(compressed)).encode("ascii") + b" /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n"
+            b"%%EOF\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory) / "guitar_bass.pdf"
+            dst = Path(directory) / "guitar_bass.gp"
+            src.write_bytes(pdf_bytes)
+            result = run_cli(
+                src,
+                dst,
+                "--tracks", "2",
+                "--tempo", "120",
+                "--track-tuning", "38,45,50,55,59,64",
+                "--track-tuning", "28,33,38,43",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with ZipFile(dst) as archive:
+                self.assertIsNone(archive.testzip())
+                score = ET.fromstring(archive.read("Content/score.gpif"))
+            tracks = score.findall("Tracks/Track")
+            self.assertEqual(len(tracks), 2)
+            self.assertEqual(
+                tracks[0].findtext("Staves/Staff/Properties/Property[@name='Tuning']/Pitches"),
+                "38 45 50 55 59 64",
+            )
+            self.assertEqual(
+                tracks[1].findtext("Staves/Staff/Properties/Property[@name='Tuning']/Pitches"),
+                "28 33 38 43",
+            )
+            self.assertEqual(
+                tracks[1].findtext("Staves/Staff/Properties/Property[@name='Tuning']/Instrument"),
+                "Bass",
+            )
+            self.assertEqual(tracks[1].findtext("Sounds/Sound/Name"), "Picked Bass")
+            self.assertEqual([b.findtext("Clef") for b in score.findall("Bars/Bar")], ["G2", "F4"])
+            midis = [int(n.findtext("Properties/Property[@name='Midi']/Number")) for n in score.findall("Notes/Note")]
+            self.assertEqual(midis, [40, 33])
+
+    def test_outlined_vector_pdf_tst1_end_to_end(self):
+        source = EXAMPLES / "tst(1).pdf"
+        if not source.is_file():
+            self.skipTest("optional local score missing in CI")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tst1.gp"
+            result = run_cli(source, output, "--tracks", "1", "--tempo", "100")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("warnings", result.stdout)
+            with ZipFile(output) as archive:
+                self.assertIsNone(archive.testzip())
+                score = ET.fromstring(archive.read("Content/score.gpif"))
+            master_bars = score.findall("MasterBars/MasterBar")
+            self.assertEqual(len(master_bars), 99)
+            self.assertEqual(master_bars[0].findtext("Key/AccidentalCount"), "-3")
+            self.assertTrue(all(mb.findtext("TripletFeel") == "Triplet16th" for mb in master_bars))
+            self.assertEqual(score.findtext("MasterTrack/Automations/Automation/Value"), "100 2")
+            notes = score.findall("Notes/Note")
+            self.assertEqual(len(notes), 3680)
+            self.assertEqual(sum(1 for n in notes if n.find("Vibrato") is not None), 0)
+            frets = {n.findtext("Properties/Property[@name='Fret']/Fret") for n in notes}
+            self.assertEqual(frets, {"0", "1", "2", "3"})
+            tie_origins = sum(1 for n in notes if n.find("Tie") is not None and n.find("Tie").get("origin") == "true")
+            tie_dests = sum(1 for n in notes if n.find("Tie") is not None and n.find("Tie").get("destination") == "true")
+            self.assertEqual(tie_origins, 89)
+            self.assertEqual(tie_dests, 89)
+
+            # 抽检第 3 页 Solo (Bar 53..60) 每拍时值与原谱严格一致
+            rhythms = {r.get("id"): (r.findtext("NoteValue"), int(r.find("AugmentationDot").get("count", "0")) if r.find("AugmentationDot") is not None else 0)
+                       for r in score.findall("Rhythms/Rhythm")}
+            bars_by_id = {b.get("id"): b for b in score.findall("Bars/Bar")}
+            voices_by_id = {v.get("id"): v for v in score.findall("Voices/Voice")}
+            beats_by_id = {b.get("id"): b for b in score.findall("Beats/Beat")}
+            solo_rhythms = []
+            for mb in master_bars[52:60]:
+                bar_id = mb.findtext("Bars").split()[0]
+                voice_id = bars_by_id[bar_id].findtext("Voices").split()[0]
+                b_ids = voices_by_id[voice_id].findtext("Beats").split()
+                solo_rhythms.append([rhythms[beats_by_id[bid].find("Rhythm").get("ref")] for bid in b_ids])
+            self.assertEqual(solo_rhythms, [
+                [("Half", 1), ("Eighth", 1), ("32nd", 0), ("32nd", 0)],
+                [("Half", 1), ("Eighth", 1), ("32nd", 0), ("32nd", 0)],
+                [("Half", 1), ("Eighth", 1), ("16th", 0)],
+                [("Half", 1), ("Eighth", 1), ("32nd", 0), ("32nd", 0)],
+                [("Half", 1), ("Eighth", 1), ("32nd", 0), ("32nd", 0)],
+                [("Half", 1), ("Eighth", 1), ("32nd", 0), ("32nd", 0)],
+                [("Whole", 0)],
+                [("Half", 0), ("Quarter", 0), ("Quarter", 0)],
+            ])

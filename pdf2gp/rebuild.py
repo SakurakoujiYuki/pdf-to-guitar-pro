@@ -2,7 +2,7 @@
 from fractions import Fraction
 import re
 
-from .gpif import beat_quarters, full_measure_rests, meter_quarters, normalize_meter
+from .gpif import beat_quarters, full_measure_rests, meter_quarters
 from .layout import (
     _cluster_hlines,
     barlines,
@@ -11,17 +11,20 @@ from .layout import (
     merge_barlines,
     staff_label,
     standard_staff_above,
+    tab_space,
 )
 from .notation import (
-    TAB_CLEF,
     annotate_top_staff,
     link_pair,
+    outlined_tab_line_glyphs,
     printed_system,
     read_glyph_system,
     read_paired_standard_system,
+    staff_key_signatures,
     staff_stems,
     staff_tempos,
     staff_time_signatures,
+    staff_triplet_feels,
 )
 from .pdfparse import Pdf
 
@@ -33,6 +36,9 @@ def track_key(index: int) -> str:
 
 
 def _char_width(glyph, space):
+    w = glyph.get("w")
+    if w is not None and w > 0:
+        return float(w)
     size = glyph.get("size")
     return size * 0.52 if size else 0.52 * space
 
@@ -209,18 +215,29 @@ def stems(d, ytop, ybot, space=6.4, x0=0.0, y_ceiling=None):
 
 def collect_tab(d, tab, key, std_staff=None):
     ys = tab["ys"]
+    n_strings = len(ys)
     ytop, ybot = ys[0], ys[-1]
-    space = (ybot - ytop) / 5.0
+    space = tab_space(tab)
     notes = []
     # PDF page space has y pointing UP: the largest y is the top staff line,
-    # which is string 1.  tab["ys"] is sorted ascending, so string = 6 - index.
+    # which is string 1.  tab["ys"] is sorted ascending, so string = n_strings - index.
     for si, y in enumerate(ys):
         for n in parse_string_notes(line_glyphs(d, y, space=space), space=space):
-            n["string"] = 6 - si
+            n["string"] = n_strings - si
             notes.append(n)
+    has_tab_glyphs = any(
+        tab["x0"] <= g["x"] <= tab["x1"] and ytop - space <= g["y"] <= ybot + space
+        for g in d.get("glyphs", ())
+    )
+    if not notes and not has_tab_glyphs:
+        for si, gs in enumerate(outlined_tab_line_glyphs(d, tab, space=space)):
+            for n in parse_string_notes(gs, space=space):
+                n["string"] = n_strings - si
+                notes.append(n)
     y_ceiling = std_staff["ys"][0] if std_staff is not None else None
     return {
-        "key": key, "ys": ys, "x0": tab["x0"], "x1": tab["x1"],
+        "key": key, "ys": ys, "string_count": n_strings,
+        "x0": tab["x0"], "x1": tab["x1"],
         "notes": notes, "stems": stems(d, ytop, ybot, space=space, x0=tab["x0"], y_ceiling=y_ceiling),
     }
 
@@ -251,7 +268,8 @@ def assign_ties(d, tabs, pending):
     curves = page_tie_curves(d)
     for t in tabs:
         ys = t["ys"]
-        space = (ys[-1] - ys[0]) / 5.0
+        n_strings = len(ys)
+        space = tab_space(t)
         pad_y = 0.55 * space
         near_x = 1.45 * space
         inner_pad = 0.18 * space
@@ -260,7 +278,7 @@ def assign_ties(d, tabs, pending):
             if not (ymin <= y <= ymax):
                 continue
             si = min(range(len(ys)), key=lambda i: abs(ys[i] - y))
-            string = 6 - si
+            string = n_strings - si
             lefts = [n for n in t["notes"]
                      if n["string"] == string and x0 - near_x <= n["x"] <= x0 + inner_pad]
             rights = [n for n in t["notes"]
@@ -286,33 +304,89 @@ def assign_ties(d, tabs, pending):
                         break
 
 
-def pm_line_end(d, x_pm, y_pm, space=6.4):
-    """Right end of the line that follows a 'P.M.' mark, or None."""
+def _continuation_line_end(
+    d, x_anchor, y_anchor, space, *, y_offset, y_tol, x_gap_range
+):
+    """查找跟随在奏法标记右侧的延续水平虚线右端点，未找到返回 None。"""
     end = None
-    target_y = y_pm + 0.36 * space
-    y_tol = 0.30 * space
-    for (x1, y1), (x2, y2), lw, col in d["segs"]:
-        if abs(y1 - y2) > max(0.4, 0.06 * space):
-            continue
-        if abs(y1 - target_y) > y_tol:
+    target_y = y_anchor + y_offset
+    min_gap, max_gap = x_gap_range
+    h_tol = max(0.4, 0.06 * space)
+    for (x1, y1), (x2, y2), _, _ in d["segs"]:
+        if abs(y1 - y2) > h_tol or abs(y1 - target_y) > y_tol:
             continue
         a, b = min(x1, x2), max(x1, x2)
-        if not (2.0 * space <= a - x_pm <= 3.3 * space):
+        if not (min_gap <= a - x_anchor <= max_gap):
             continue
         end = b if end is None else max(end, b)
     return end
 
 
-def pm_notes(d, t):
+def _apply_span_mark(
+    d,
+    notes,
+    marks,
+    space,
+    flag_key,
+    *,
+    anchor_offset,
+    max_anchor_dist,
+    line_y_offset,
+    line_y_tol,
+    line_gap_range,
+    min_span_extra,
+    note_tol,
+    min_note_offset=None,
+):
+    """为一组 (sx, ex, ly) 奏法标记匹配起始拍并沿延续线批量标记 note[flag_key]。"""
+    for sx, ex, ly in sorted(marks):
+        cands = (
+            [n for n in notes if n["x"] >= sx - min_note_offset]
+            if min_note_offset is not None
+            else notes
+        )
+        if not cands:
+            continue
+        anchor_x = sx + anchor_offset
+        near = min(cands, key=lambda n: abs(n["x"] - anchor_x))
+        if abs(near["x"] - anchor_x) > max_anchor_dist:
+            continue
+        end = _continuation_line_end(
+            d,
+            ex,
+            ly,
+            space,
+            y_offset=line_y_offset,
+            y_tol=line_y_tol,
+            x_gap_range=line_gap_range,
+        )
+        if end is not None and end > near["x"] + min_span_extra:
+            for n in notes:
+                if near["x"] - note_tol <= n["x"] <= end + note_tol:
+                    n[flag_key] = True
+        else:
+            for n in notes:
+                if abs(n["x"] - near["x"]) < note_tol:
+                    n[flag_key] = True
+
+
+def pm_notes(d, t, y_ceiling=None):
     """Mark notes that carry the P.M. mark.
 
     The sheet prints 'P.M.' a little left of the note it applies to.  When a
     dotted continuation line follows, every note under that line is palm muted;
     without it, only the note directly under the mark is."""
+    if not t["notes"]:
+        return
     top = t["ys"][-1]
-    space = (top - t["ys"][0]) / 5.0
+    space = tab_space(t)
+    y_hi = (
+        min(top + 4.8 * space, y_ceiling - 0.15 * space)
+        if y_ceiling is not None
+        else top + 4.0 * space
+    )
     marks = [
-        (g["x"], g["y"])
+        (g["x"], g["x"], g["y"])
         for g in d["glyphs"]
         if (
             g["ch"] == "P"
@@ -322,44 +396,24 @@ def pm_notes(d, t):
                 and 0.35 * space < other["x"] - g["x"] < 2.0 * space
                 for other in d["glyphs"]
             )
-            and top + 0.25 * space < g["y"] < top + 2.5 * space
+            and top + 0.25 * space < g["y"] < y_hi
             and t["x0"] - 0.8 * space <= g["x"] <= t["x1"] + 0.8 * space
         )
     ]
-    note_tol = 0.25 * space
-    for px, py in sorted(marks):
-        if not t["notes"]:
-            continue
-        anchor_x = px + space
-        near = min(t["notes"], key=lambda n: abs(n["x"] - anchor_x))
-        if abs(near["x"] - anchor_x) > 1.6 * space:
-            continue
-        end = pm_line_end(d, px, py, space)
-        if end is not None and end > near["x"] + 0.5 * space:
-            for n in t["notes"]:
-                if near["x"] - note_tol <= n["x"] <= end + note_tol:
-                    n["pm"] = True
-        else:
-            for n in t["notes"]:
-                if abs(n["x"] - near["x"]) < note_tol:
-                    n["pm"] = True
-
-
-def let_ring_line_end(d, x_end, y_lr, space=6.4):
-    """查找跟在 'let ring' 右侧的延续水平虚线右端点。"""
-    end = None
-    target_y = y_lr + 0.35 * space
-    y_tol = 0.4 * space
-    for (x1, y1), (x2, y2), _, _ in d["segs"]:
-        if abs(y1 - y2) > max(0.4, 0.06 * space):
-            continue
-        if abs(y1 - target_y) > y_tol:
-            continue
-        a, b = min(x1, x2), max(x1, x2)
-        if not (0.2 * space <= a - x_end <= 2.5 * space):
-            continue
-        end = b if end is None else max(end, b)
-    return end
+    _apply_span_mark(
+        d,
+        t["notes"],
+        marks,
+        space,
+        "pm",
+        anchor_offset=space,
+        max_anchor_dist=1.6 * space,
+        line_y_offset=0.36 * space,
+        line_y_tol=0.30 * space,
+        line_gap_range=(2.0 * space, 3.3 * space),
+        min_span_extra=0.5 * space,
+        note_tol=0.25 * space,
+    )
 
 
 def let_ring_notes(d, t):
@@ -367,7 +421,7 @@ def let_ring_notes(d, t):
     if not t["notes"]:
         return
     top = t["ys"][-1]
-    space = (top - t["ys"][0]) / 5.0
+    space = tab_space(t)
     above = sorted(
         (
             g for g in d["glyphs"]
@@ -393,24 +447,21 @@ def let_ring_notes(d, t):
             ly = row[m.start()]["y"]
             marks.append((sx, ex, ly))
 
-    note_tol = 0.35 * space
-    for sx, ex, ly in sorted(marks):
-        anchor_x = sx + 1.5 * space
-        cands = [n for n in t["notes"] if n["x"] >= sx - 0.3 * space]
-        if not cands:
-            continue
-        near = min(cands, key=lambda n: abs(n["x"] - anchor_x))
-        if abs(near["x"] - anchor_x) > 2.5 * space:
-            continue
-        end = let_ring_line_end(d, ex, ly, space)
-        if end is not None and end > near["x"] + 0.3 * space:
-            for n in t["notes"]:
-                if near["x"] - note_tol <= n["x"] <= end + note_tol:
-                    n["let_ring"] = True
-        else:
-            for n in t["notes"]:
-                if abs(n["x"] - near["x"]) < note_tol:
-                    n["let_ring"] = True
+    _apply_span_mark(
+        d,
+        t["notes"],
+        marks,
+        space,
+        "let_ring",
+        anchor_offset=1.5 * space,
+        max_anchor_dist=2.5 * space,
+        line_y_offset=0.35 * space,
+        line_y_tol=0.4 * space,
+        line_gap_range=(0.2 * space, 2.5 * space),
+        min_span_extra=0.3 * space,
+        note_tol=0.35 * space,
+        min_note_offset=0.3 * space,
+    )
 
 
 def round_quarters(v):
@@ -586,6 +637,105 @@ def _single_staff_bars(d, low, high, space):
     return xs
 
 
+def _resolve_measure_beats(
+    t, mi, x0, x1, space, cur_meter, is_score_first_bar, pickup
+):
+    """按四层回退解析单个小节的拍列表与拍号，并在必要时处理首小节弱起与总拍数填充。"""
+    target_q = meter_quarters(cur_meter)
+    target_f = float(target_q)
+    ns = [n for n in t["notes"] if x0 - 0.16 * space <= n["x"] < x1]
+    st = [s for s in t["stems"] if x0 - 0.16 * space <= s["x"] < x1]
+    printed = t["glyph_bars"][mi] if t["glyph_bars"] is not None else []
+    engraved = t["engraved"]
+    printed_q = (
+        sum((beat_quarters(b) for b in printed), Fraction(0))
+        if printed and all(b["dur"] > 0 for b in printed)
+        else None
+    )
+
+    if printed_q == target_q:
+        beats = printed
+    elif (
+        is_score_first_bar
+        and printed_q is not None
+        and 0 < printed_q < target_q
+        and any(b["notes"] for b in printed)
+    ):
+        beats = [{"dur": rd, "notes": []} for rd in rest_run(float(target_q - printed_q))] + printed
+    elif engraved is not None:
+        cur_meter, beats = engraved[mi]
+        target_q = meter_quarters(cur_meter)
+        target_f = float(target_q)
+        eng_q = sum((beat_quarters(b) for b in beats), Fraction(0))
+        if eng_q != target_q:
+            if is_score_first_bar and 0 < eng_q < target_q and any(b["notes"] for b in beats):
+                beats = [{"dur": rd, "notes": []} for rd in rest_run(float(target_q - eng_q))] + beats
+            else:
+                beats = beats_for_measure(ns, st, x0, x1, space=space, meter=cur_meter)
+    else:
+        beats = beats_for_measure(ns, st, x0, x1, space=space, meter=cur_meter)
+
+    if not beats:
+        beats = full_measure_rests(cur_meter)
+
+    # only the very first measure of the whole score is a pickup bar
+    if pickup and is_score_first_bar and target_f > 0.5:
+        alln = [n for b in beats for n in b["notes"]]
+        if alln:
+            beats = [{"dur": rd, "notes": []} for rd in rest_run(target_f - 0.5)]
+            beats.append({"dur": 0.5, "notes": alln})
+
+    total = float(sum((beat_quarters(b) for b in beats), Fraction(0)))
+    if abs(total - target_f) > 0.02:
+        for bb, dd in zip(beats, fill_durations(len(beats), total=target_f)):
+            bb["dur"] = dd
+        total = float(sum((beat_quarters(bb) for bb in beats), Fraction(0)))
+    return cur_meter, beats, total, target_f
+
+
+def _collect_system_markers(d, tabs, edges, space, sys_start_meter, key_sig, triplet_feel, is_score_first_sys):
+    """提取系统内的拍号、速度、Swing 记号与调号事件。"""
+    raw_sigs = []
+    for t in tabs:
+        raw_sigs.extend(staff_time_signatures(d, t, space, std_staff=t["std_staff"]))
+    raw_sigs.sort(key=lambda item: item[0])
+    sig_events = []
+    for sx, sm in raw_sigs:
+        if sig_events and abs(sx - sig_events[-1][0]) < 0.5 * space and sm == sig_events[-1][1]:
+            continue
+        sig_events.append((sx, sm))
+
+    bar_meters = []
+    cur_m = sys_start_meter
+    for left, right in zip(edges, edges[1:]):
+        for sx, sm in sig_events:
+            if left - 0.2 * space <= sx < right:
+                cur_m = sm
+        bar_meters.append(cur_m)
+
+    top_ref = tabs[0]
+    bar_tempos = staff_tempos(
+        d, top_ref, edges, space, std_staff=top_ref["std_staff"], is_first_system=is_score_first_sys
+    )
+    bar_feels = staff_triplet_feels(
+        d, top_ref, edges, space, std_staff=top_ref["std_staff"], is_first_system=is_score_first_sys
+    )
+    meas_feels = []
+    for mi in range(len(edges) - 1):
+        if mi in bar_feels:
+            triplet_feel = bar_feels[mi]
+        meas_feels.append(triplet_feel)
+
+    bar_keys = {}
+    if top_ref["std_staff"] is not None:
+        bar_keys = staff_key_signatures(
+            d, top_ref["std_staff"], edges, space, sig_events=sig_events, prev_key_sig=key_sig
+        )
+        if bar_keys:
+            key_sig = bar_keys[max(bar_keys)]
+    return bar_meters, bar_tempos, meas_feels, bar_keys, key_sig, triplet_feel
+
+
 def build(path, track_count, pickup):
     if track_count < 1:
         raise ValueError(f"Unsupported track count: {track_count}")
@@ -596,21 +746,24 @@ def build(path, track_count, pickup):
     pending_ties = []
     sys_global = 0
     meter = (4, 4)
+    key_sig = None
+    triplet_feel = None
     previous_std = {k: {} for k in keys}
     previous_glyph_notes = {k: {} for k in keys}
     for pi in range(len(pdf.pages)):
         d = pdf.parse_page(pi)
         systems = group_systems(d, track_count=track_count)
         if not systems or any(len(sys_tabs) != track_count for sys_tabs in systems):
-            raise ValueError(f"Page {pi + 1}: cannot locate the requested six-string TAB layout.")
+            raise ValueError(f"Page {pi + 1}: cannot locate the requested TAB layout.")
         first_tab = systems[0][0]
-        page_space = (first_tab["ys"][-1] - first_tab["ys"][0]) / 5.0
-        all_bars = barlines(d, space=page_space)
+        page_space = tab_space(first_tab)
+        min_strings = min(len(tab["ys"]) for sys_tabs in systems for tab in sys_tabs)
+        all_bars = barlines(d, space=page_space, min_strings=min_strings)
         h_rows = _cluster_hlines(hlines(d))
         for sys_tabs in systems:
             top_y = sys_tabs[-1]["ys"][0]
             ref_tab = sys_tabs[0]
-            space = (ref_tab["ys"][-1] - ref_tab["ys"][0]) / 5.0
+            space = tab_space(ref_tab)
             bars = sorted(x for x, y, h in all_bars if abs(y - top_y) < 0.8 * space)
             tabs = []
             for idx_t, raw_tab in enumerate(sys_tabs):
@@ -631,34 +784,32 @@ def build(path, track_count, pickup):
                 inner_bars = [x for x in single_bars if left + 0.8 * space < x < right - 0.9 * space]
                 edges = [left, *merge_barlines(inner_bars, tol=0.65 * space), right]
 
-            for t in tabs:
+            for idx_t, t in enumerate(tabs):
                 t["sys_id"] = sys_global
-                pm_notes(d, t)
+                if t["std_staff"] is not None:
+                    pm_ceiling = t["std_staff"]["ys"][0]
+                elif idx_t > 0:
+                    pm_ceiling = tabs[idx_t - 1]["ys"][0]
+                else:
+                    pm_ceiling = None
+                pm_notes(d, t, y_ceiling=pm_ceiling)
                 let_ring_notes(d, t)
             is_first_system = (sys_global == 0)
             sys_global += 1
             sys_start_meter = meter
 
-            # 统一收集系统内拍号切换（各轨及配对五线谱合并）并映射到各小节
-            raw_sigs = []
-            for t in tabs:
-                raw_sigs.extend(staff_time_signatures(d, t, space, std_staff=t["std_staff"]))
-            raw_sigs.sort(key=lambda item: item[0])
-            sig_events = []
-            for sx, sm in raw_sigs:
-                if sig_events and abs(sx - sig_events[-1][0]) < 0.5 * space and sm == sig_events[-1][1]:
-                    continue
-                sig_events.append((sx, sm))
-            bar_meters = []
-            cur_m = sys_start_meter
-            for left, right in zip(edges, edges[1:]):
-                for sx, sm in sig_events:
-                    if left - 0.2 * space <= sx < right:
-                        cur_m = sm
-                bar_meters.append(cur_m)
-
-            top_ref = tabs[0]
-            bar_tempos = staff_tempos(d, top_ref, edges, space, std_staff=top_ref["std_staff"])
+            bar_meters, bar_tempos, meas_feels, bar_keys, key_sig, triplet_feel = (
+                _collect_system_markers(
+                    d,
+                    tabs,
+                    edges,
+                    space,
+                    sys_start_meter,
+                    key_sig,
+                    triplet_feel,
+                    pi == 0 and is_first_system,
+                )
+            )
 
             for t in tabs:
                 t["glyph_bars"] = read_glyph_system(
@@ -667,7 +818,7 @@ def build(path, track_count, pickup):
                 t["engraved"] = None
                 if t["glyph_bars"] is None:
                     t_low, t_high = t["ys"][0], t["ys"][-1]
-                    t_space = (t_high - t_low) / 5.0
+                    t_space = tab_space(t)
                     track_bars = _single_staff_bars(d, t_low, t_high, t_space)
                     if t["std_staff"] is not None and not t["stems"]:
                         t["engraved"] = read_paired_standard_system(
@@ -695,64 +846,29 @@ def build(path, track_count, pickup):
                         if other is not t and other["stems"]:
                             t["stems"] = other["stems"]
                             break
+
             for t in tabs:
                 label = staff_label(d, t, std_staff=t["std_staff"]) if is_first_system else ""
                 row_start = len(tracks[t["key"]])
                 for mi in range(len(edges) - 1):
                     x0, x1 = edges[mi], edges[mi + 1]
-                    cur_meter = bar_meters[mi]
-                    target_q = meter_quarters(cur_meter)
-                    target_f = float(target_q)
-                    ns = [n for n in t["notes"] if x0 - 0.16 * space <= n["x"] < x1]
-                    st = [s for s in t["stems"] if x0 - 0.16 * space <= s["x"] < x1]
-                    is_score_first_bar = (pi == 0 and is_first_system and mi == 0)
-                    printed = t["glyph_bars"][mi] if t["glyph_bars"] is not None else []
-                    engraved = t["engraved"]
-                    printed_q = (
-                        sum((beat_quarters(b) for b in printed), Fraction(0))
-                        if printed and all(b["dur"] > 0 for b in printed) else None
+                    cur_meter, beats, total, target_f = _resolve_measure_beats(
+                        t, mi, x0, x1, space, bar_meters[mi], pi == 0 and is_first_system and mi == 0, pickup
                     )
-                    if printed_q == target_q:
-                        beats = printed
-                    elif (is_score_first_bar and printed_q is not None
-                          and 0 < printed_q < target_q and any(b["notes"] for b in printed)):
-                        beats = [{"dur": rd, "notes": []} for rd in rest_run(float(target_q - printed_q))] + printed
-                    elif engraved is not None:
-                        cur_meter, beats = engraved[mi]
-                        target_q = meter_quarters(cur_meter)
-                        target_f = float(target_q)
-                        eng_q = sum((beat_quarters(b) for b in beats), Fraction(0))
-                        if eng_q != target_q:
-                            if (is_score_first_bar and 0 < eng_q < target_q
-                                    and any(b["notes"] for b in beats)):
-                                beats = [{"dur": rd, "notes": []} for rd in rest_run(float(target_q - eng_q))] + beats
-                            else:
-                                beats = beats_for_measure(ns, st, x0, x1, space=space, meter=cur_meter)
-                    else:
-                        beats = beats_for_measure(ns, st, x0, x1, space=space, meter=cur_meter)
-                    if not beats:
-                        beats = full_measure_rests(cur_meter)
-                    # only the very first measure of the whole score is a pickup bar
-                    if pickup and pi == 0 and is_first_system and mi == 0 and target_f > 0.5:
-                        alln = [n for b in beats for n in b["notes"]]
-                        if alln:
-                            beats = [{"dur": rd, "notes": []} for rd in rest_run(target_f - 0.5)]
-                            beats.append({"dur": 0.5, "notes": alln})
-                    total = float(sum((beat_quarters(b) for b in beats), Fraction(0)))
-                    if abs(total - target_f) > 0.02:
-                        for bb, dd in zip(beats, fill_durations(len(beats), total=target_f)):
-                            bb["dur"] = dd
-                        total = float(sum((beat_quarters(bb) for bb in beats), Fraction(0)))
                     if abs(total - target_f) > 0.05:
                         report.append("p%d sys%.0f %s m%d total=%.2f beats=%d" % (
                             pi + 1, top_y, t["key"], mi + 1, total, len(beats)))
                     meas = {
                         "page": pi + 1, "sys": top_y, "m": mi + 1,
                         "label": label,
+                        "string_count": len(t["ys"]),
                         "x0": x0, "x1": x1, "beats": beats, "meter": cur_meter,
+                        "key_sig": bar_keys.get(mi, key_sig if key_sig is not None else 0),
                     }
                     if mi in bar_tempos:
                         meas["tempo"] = bar_tempos[mi]
+                    if meas_feels[mi]:
+                        meas["triplet_feel"] = meas_feels[mi]
                     tracks[t["key"]].append(meas)
                 if t["key"] == "I":
                     annotate_top_staff(d, t, tracks["I"][row_start:], std_staff=t["std_staff"])

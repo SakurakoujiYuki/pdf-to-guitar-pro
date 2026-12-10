@@ -165,6 +165,17 @@ class ProbeTest(unittest.TestCase):
                     time_signature=(4, 4),
                 ),
             ),
+            (
+                "tst(1).pdf",
+                ScoreInfo(
+                    tracks=1,
+                    tempo=100,
+                    tuning=None,
+                    title=None,
+                    artist=None,
+                    time_signature=(4, 4),
+                ),
+            ),
         ]
         for filename, expected in optional_cases:
             pdf_path = EXAMPLES / filename
@@ -516,3 +527,84 @@ class ProbeTest(unittest.TestCase):
             p6 = Path(directory) / "three_tracks.pdf"
             p6.write_bytes(self._build_single_font_pdf([three_track_stream]))
             self.assertEqual(probe_pdf(p6).tracks, 3)
+
+    def test_multi_string_tunings_per_track_probe_and_japanese_credits(self):
+        # 1) 4/5/7/8 弦调弦音名与文本解析
+        self.assertEqual(note_names_to_midi(["E", "A", "D", "G"]), (28, 33, 38, 43))
+        self.assertEqual(note_names_to_midi(["B", "E", "A", "D", "G"]), (23, 28, 33, 38, 43))
+        self.assertEqual(note_names_to_midi(["B", "E", "A", "D", "G", "B", "E"]), (35, 40, 45, 50, 55, 59, 64))
+        self.assertEqual(note_names_to_midi(["F#", "B", "E", "A", "D", "G", "B", "E"]), (30, 35, 40, 45, 50, 55, 59, 64))
+        self.assertEqual(parse_tuning_from_text("1=G 2=D 3=A 4=E"), (28, 33, 38, 43))
+        self.assertEqual(parse_tuning_from_text("Drop D", string_count=4), (26, 33, 38, 43))
+
+        # 2) 双轨异调 (上轨 6 弦 Drop D + 下轨 4 弦标准 E 贝斯) + 日文制作词行过滤
+        cmds = [
+            "60.0 540.0 m 60.0 692.0 l S",
+            "540.0 540.0 m 540.0 692.0 l S",
+        ]
+        for idx, ch in enumerate(("D", "A", "D", "G", "B", "E")):
+            y = 660.0 + idx * 6.4
+            cmds.append(f"60.0 {y:.1f} m 540.0 {y:.1f} l S")
+            cmds.append(f"BT /TT1 7 Tf 48.0 {y - 2.0:.1f} Td ({ch}) Tj ET")
+        for idx, ch in enumerate(("E", "A", "D", "G")):
+            y = 540.0 + idx * 8.0
+            cmds.append(f"60.0 {y:.1f} m 540.0 {y:.1f} l S")
+            cmds.append(f"BT /TT1 7 Tf 48.0 {y - 2.0:.1f} Td ({ch}) Tj ET")
+        cmds.append("BT /TT1 8 Tf 150.0 538.0 Td (5) Tj ET")
+        cmds.append("BT /TT1 22 Tf 220.0 770.0 Td (Mixed Band Score) Tj ET")
+        # 日文制作署名行（含 UTF-16BE ToUnicode 测试跳过：用 ASCII 测非作者过滤则由 _is_non_title_metadata / _CREDIT_LINE_RE 直接测）
+        mixed_stream = "\n".join(cmds).encode("ascii")
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "mixed_band.pdf"
+            pdf_path.write_bytes(self._build_single_font_pdf([mixed_stream]))
+            info = probe_pdf(pdf_path)
+            self.assertEqual(info.tracks, 2)
+            self.assertEqual(info.title, "Mixed Band Score")
+            self.assertEqual(info.tuning, (38, 45, 50, 55, 59, 64))
+            self.assertEqual(info.track_tunings, ((38, 45, 50, 55, 59, 64), (28, 33, 38, 43)))
+            self.assertEqual(info.track_string_counts, (6, 4))
+
+        # 3) 日文制作行（作詞/作曲/編曲）不得误判为作者
+        from pdf2gp.probe import _extract_title_and_artist
+        jp_glyphs = [
+            {"ch": c, "x": 220.0 + i * 12.0, "y": 760.0, "size": 22.0}
+            for i, c in enumerate("Sample Song")
+        ] + [
+            {"ch": c, "x": 380.0 + i * 7.0, "y": 730.0, "size": 10.0}
+            for i, c in enumerate("作詞・作曲: Tarou")
+        ]
+        title, artist = _extract_title_and_artist(jp_glyphs, None)
+        self.assertEqual((title, artist), ("Sample Song", None))
+
+    def test_probe_outlined_tempo_without_fonts(self):
+        # 构造无 /Font 的全矢量转曲单页 PDF，包含 6 线 TAB 与 ♩ = 128 轮廓速度
+        cmds = [_tab_staff_stream(600.0, x0=40.0, x1=520.0, gap=6.4).decode("ascii")]
+        def fill_poly(pts):
+            s = f"{pts[0][0]:.2f} {pts[0][1]:.2f} m " + " ".join(f"{x:.2f} {y:.2f} l" for x, y in pts[1:]) + " f"
+            cmds.append(s)
+        # 音符轮廓 + '=' 双横条 + 数字 '1' '2' '8'
+        fill_poly([(65.0, 680.0), (68.5, 680.0), (68.5, 690.0), (65.0, 690.0)])
+        fill_poly([(73.0, 684.5), (78.5, 684.5), (78.5, 685.1), (73.0, 685.1)])
+        fill_poly([(73.0, 682.8), (78.5, 682.8), (78.5, 683.4), (73.0, 683.4)])
+        # '1'
+        fill_poly([(83.6, 688.0), (85.3, 688.0), (85.3, 681.2), (83.6, 681.2),
+                   (83.6, 686.2), (82.1, 685.4), (81.8, 686.3)])
+        # '2'
+        fill_poly([(87.0, 686.2), (87.3, 687.5), (88.0, 688.0), (90.0, 688.0), (90.8, 687.2),
+                   (90.9, 685.8), (90.1, 684.6), (88.1, 682.3), (90.9, 682.3), (90.9, 681.2),
+                   (86.7, 681.2), (86.7, 682.3), (88.9, 684.6), (89.7, 685.8), (89.6, 686.8),
+                   (88.0, 686.8), (87.8, 686.0)])
+        # '8' (外框 + 上下双孔)
+        fill_poly([(92.6, 681.2), (95.4, 681.2), (96.1, 682.7), (95.5, 684.5), (96.0, 686.2),
+                   (95.3, 688.0), (92.7, 688.0), (92.0, 686.2), (92.5, 684.5), (91.9, 682.7)])
+        fill_poly([(92.9, 685.0), (95.1, 685.0), (95.1, 687.0), (92.9, 687.0)])
+        fill_poly([(92.8, 682.2), (95.2, 682.2), (95.2, 684.0), (92.8, 684.0)])
+
+        stream = "\n".join(cmds).encode("ascii")
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "outlined_tempo.pdf"
+            pdf_path.write_bytes(self._build_single_font_pdf([stream]))
+            info = probe_pdf(pdf_path)
+            self.assertEqual(info.tracks, 1)
+            self.assertEqual(info.tempo, 128)

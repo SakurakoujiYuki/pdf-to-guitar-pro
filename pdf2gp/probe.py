@@ -7,8 +7,8 @@ import re
 from statistics import median
 from typing import Sequence
 
-from .layout import group_systems, standard_staff_above
-from .notation import staff_time_signatures
+from .layout import group_systems, standard_staff_above, tab_space
+from .notation import outlined_tempos_in_band, staff_time_signatures
 from .pdfparse import Pdf
 from .tuning import (
     ACCIDENTAL_CHARS,
@@ -43,7 +43,7 @@ _STRING_EQ_NOTE_RE = re.compile(r"^(?:[①-⑥\d]\s*)?=\s*[A-G][#b♯♭]?$", re
 _CREDIT_LINE_RE = re.compile(
     r"^(?:words\s*(?:&|and)\s*music|music\s*(?:&|and)\s*words|words|lyrics|music|"
     r"composed|arranged|tabbed|transcribed|transcription|scored|copyright|©|\(c\)|"
-    r"作词|作曲|编曲|词曲|制谱|扒谱|记谱)\b",
+    r"作词|作曲|编曲|词曲|制谱|扒谱|记谱|作詞|編曲|詞曲|採譜)\b",
     re.IGNORECASE,
 )
 _ARTIST_CREDIT_PREFIX_RE = re.compile(
@@ -69,10 +69,12 @@ class ScoreInfo:
 
     tracks: int | None = None
     tempo: int | None = None
-    tuning: tuple[int, int, int, int, int, int] | None = None
+    tuning: tuple[int, ...] | None = None
     title: str | None = None
     artist: str | None = None
     time_signature: tuple[int, int] | None = None
+    track_tunings: tuple[tuple[int, ...] | None, ...] | None = None
+    track_string_counts: tuple[int, ...] | None = None
 
 
 def parse_tempo_from_text(text: str) -> int | None:
@@ -196,7 +198,7 @@ def _extract_title_and_artist(
     """根据页眉字号层级、居中/右对齐版式与元信息过滤通用提取曲名与作者名。"""
     if top_tab is not None:
         ys = top_tab["ys"]
-        space = (ys[-1] - ys[0]) / 5.0 if len(ys) == 6 and ys[-1] > ys[0] else 6.5
+        space = tab_space(top_tab) if len(ys) >= 4 and ys[-1] > ys[0] else 6.5
         base_y = ref_top_y if ref_top_y is not None else ys[-1]
         header_glyphs = [g for g in glyphs if g["y"] > base_y + 1.0 * space]
         ref_cx: float | None = (top_tab["x0"] + top_tab["x1"]) / 2.0
@@ -314,12 +316,12 @@ def _extract_title_and_artist(
 
 def _extract_left_staff_tuning(
     glyphs: Sequence[dict], top_tab: dict
-) -> tuple[int, int, int, int, int, int] | None:
-    """方式 A：从最顶部六线谱左侧提取 6 条弦的调弦音名并转为 MIDI。"""
+) -> tuple[int, ...] | None:
+    """方式 A：从六线/多线谱表左侧提取所有弦的调弦音名并转为 MIDI（支持 4..8 弦）。"""
     ys = top_tab["ys"]
-    if len(ys) != 6:
+    if not 4 <= len(ys) <= 8:
         return None
-    space = (ys[-1] - ys[0]) / 5.0
+    space = tab_space(top_tab)
     if space <= 0:
         return None
 
@@ -382,7 +384,7 @@ def _extract_left_staff_tuning(
         selected_xs.append(best_x)
         selected_names.append(best_name)
 
-    # 6 弦调弦字母应处于相近的垂直列中，防止偶发散落字符误拼
+    # N 弦调弦字母应处于相近的垂直列中，防止偶发散落字符误拼
     if max(selected_xs) - min(selected_xs) > 1.6 * space:
         return None
 
@@ -392,25 +394,27 @@ def _extract_left_staff_tuning(
         return None
 
 
-def _detect_tracks(page_data: dict) -> tuple[int | None, list[dict]]:
-    """根据页面矢量谱表与系统聚类识别音轨数量（支持 1、2 及更多吉他轨）。"""
+def _detect_tracks(page_data: dict) -> tuple[int | None, list[dict], list[dict]]:
+    """根据页面矢量谱表与系统聚类识别音轨数量及首系统由上到下的轨道列表。"""
     systems = group_systems(page_data)
     if not systems:
-        return None, []
+        return None, [], []
     ordered_tabs = [tab for sys_tabs in systems for tab in sys_tabs]
-    return len(systems[0]), list(reversed(ordered_tabs))
+    return len(systems[0]), list(reversed(ordered_tabs)), list(systems[0])
 
 
 def _probe_page_metadata(
-    page_data: dict, top_tab: dict | None
+    page_data: dict, top_tab: dict | None, sys_tabs: Sequence[dict] = ()
 ) -> tuple[
     int | None,
-    tuple[int, int, int, int, int, int] | None,
+    tuple[int, ...] | None,
     str | None,
     str | None,
     tuple[int, int] | None,
+    tuple[tuple[int, ...] | None, ...] | None,
+    tuple[int, ...] | None,
 ]:
-    """从单页数据中探测 BPM、调弦、曲名、作者名与初始拍号（页眉优先，其次谱表左侧与全页兜底）。"""
+    """从单页数据中探测 BPM、调弦（含分轨调弦与弦数）、曲名、作者名与初始拍号。"""
     glyphs = page_data.get("glyphs", [])
     std_staff = standard_staff_above(page_data, top_tab) if top_tab is not None else None
     ref_top_y = std_staff["ys"][-1] if std_staff is not None else None
@@ -424,20 +428,45 @@ def _probe_page_metadata(
     tempo = parse_tempo_from_text("\n".join(above_lines))
     if tempo is None:
         tempo = parse_tempo_from_text("\n".join(all_lines))
+    if tempo is None and top_tab is not None:
+        sp = tab_space(top_tab)
+        if sp > 0:
+            outlined = outlined_tempos_in_band(
+                page_data, 0.0, top_tab["x1"] + 2.0 * sp, top_y, top_y + 28.0 * sp, sp
+            )
+            if outlined:
+                tempo = outlined[0][1]
 
-    tuning: tuple[int, int, int, int, int, int] | None = None
-    if top_tab is not None:
+    first_strings = len(top_tab["ys"]) if top_tab is not None else None
+    per_track_tunings = [
+        _extract_left_staff_tuning(glyphs, tab) for tab in sys_tabs
+    ]
+    per_track_counts = [len(tab["ys"]) for tab in sys_tabs]
+    track_string_counts: tuple[int, ...] | None = (
+        tuple(per_track_counts) if per_track_counts and any(c != 6 for c in per_track_counts) else None
+    )
+
+    tuning: tuple[int, ...] | None = per_track_tunings[0] if per_track_tunings else None
+    if tuning is None and top_tab is not None:
         tuning = _extract_left_staff_tuning(glyphs, top_tab)
     if tuning is None and above_lines:
-        tuning = parse_tuning_from_text("\n".join(above_lines))
+        tuning = parse_tuning_from_text("\n".join(above_lines), string_count=first_strings)
     if tuning is None:
         explicit_lines = [
             line
             for line in all_lines
-            if TUNING_HEADER_RE.search(line) or len(STRING_ASSIGN_RE.findall(line)) == 6
+            if TUNING_HEADER_RE.search(line) or len(STRING_ASSIGN_RE.findall(line)) >= 4
         ]
         if explicit_lines:
-            tuning = parse_tuning_from_text("\n".join(explicit_lines))
+            tuning = parse_tuning_from_text("\n".join(explicit_lines), string_count=first_strings)
+
+    track_tunings: tuple[tuple[int, ...] | None, ...] | None = None
+    if len(per_track_tunings) >= 2:
+        non_none = [t for t in per_track_tunings if t is not None]
+        if len(non_none) >= 2 and len(set(non_none)) >= 2:
+            track_tunings = tuple(per_track_tunings)
+        elif len(non_none) == 1 and track_string_counts is not None:
+            track_tunings = tuple(per_track_tunings)
 
     title, artist = _extract_title_and_artist(glyphs, top_tab, ref_top_y=ref_top_y)
     time_signature: tuple[int, int] | None = None
@@ -445,31 +474,35 @@ def _probe_page_metadata(
         sigs = staff_time_signatures(page_data, top_tab, std_staff=std_staff)
         if sigs:
             time_signature = sigs[0][1]
-    return tempo, tuning, title, artist, time_signature
+    return tempo, tuning, title, artist, time_signature, track_tunings, track_string_counts
 
 
 def probe_pdf(path: str | Path) -> ScoreInfo:
     """只读探测 PDF 前几页（优先第 1 页，无谱表时最多查至第 3 页）的音轨数、BPM、调弦、曲名、作者名与拍号。"""
     pdf = Pdf(str(Path(path)))
     first_page = pdf.parse_page(0)
-    tracks, gs = _detect_tracks(first_page)
-    tempo, tuning, title, artist, time_signature = _probe_page_metadata(
-        first_page, gs[-1] if gs else None
+    tracks, gs, sys_tabs = _detect_tracks(first_page)
+    tempo, tuning, title, artist, time_signature, track_tunings, track_string_counts = _probe_page_metadata(
+        first_page, gs[-1] if gs else None, sys_tabs=sys_tabs
     )
 
     if not gs:
         for pi in range(1, min(3, len(pdf.pages))):
             page_data = pdf.parse_page(pi)
-            tracks_i, gs_i = _detect_tracks(page_data)
+            tracks_i, gs_i, sys_tabs_i = _detect_tracks(page_data)
             if gs_i:
                 tracks = tracks_i
-                t_i, tu_i, ti_i, ar_i, ts_i = _probe_page_metadata(
-                    page_data, gs_i[-1]
+                t_i, tu_i, ti_i, ar_i, ts_i, tt_i, tsc_i = _probe_page_metadata(
+                    page_data, gs_i[-1], sys_tabs=sys_tabs_i
                 )
                 if tempo is None:
                     tempo = t_i
                 if tuning is None:
                     tuning = tu_i
+                if track_tunings is None:
+                    track_tunings = tt_i
+                if track_string_counts is None:
+                    track_string_counts = tsc_i
                 if time_signature is None:
                     time_signature = ts_i
                 if title is None:
@@ -487,4 +520,6 @@ def probe_pdf(path: str | Path) -> ScoreInfo:
         title=title,
         artist=artist,
         time_signature=time_signature,
+        track_tunings=track_tunings,
+        track_string_counts=track_string_counts,
     )
